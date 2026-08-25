@@ -101,67 +101,112 @@ stock_code = row["stock_code"]
 corp_name = row["corp_name"]
 
 run = st.button("🚀 분석 시작", type="primary")
-if not run:
+
+# Streamlit은 어떤 버튼을 눌러도 스크립트 전체를 다시 실행합니다.
+# 따라서 '분석 시작' 결과를 session_state에 저장해 두지 않으면,
+# AI 버튼 클릭 시 run=False가 되어 첫 화면으로 돌아갑니다.
+analysis_key = f"{corp_code}:{stock_code}:{risk_free_rate:.6f}:{erp:.6f}:{tax_rate:.6f}"
+
+if run:
+    # 다른 기업/가정으로 새 분석을 시작하면 기존 AI 리포트는 폐기
+    st.session_state.pop("ai_report", None)
+    st.session_state.pop("ai_report_key", None)
+
+    # ------------------------------------------------------------------
+    # 재무제표 수집 (당기 기준 최신 사업보고서, 없으면 이전 연도로 fallback)
+    # ------------------------------------------------------------------
+    current_year = datetime.now().year
+    fin_df, fs_div_used, used_year = pd.DataFrame(), None, None
+
+    with st.spinner("OpenDART에서 재무제표 조회 중..."):
+        for y in [current_year - 1, current_year - 2, current_year - 3]:
+            df, fs_div = dart_client.get_financials_with_fallback(dart_key, corp_code, str(y))
+            if not df.empty:
+                fin_df, fs_div_used, used_year = df, fs_div, y
+                break
+
+    if fin_df.empty:
+        st.error("해당 기업의 사업보고서 재무제표를 찾지 못했습니다. (최근 상장/비적정 공시 등의 사유일 수 있습니다)")
+        st.stop()
+
+    fs_label = "연결재무제표(CFS)" if fs_div_used == "CFS" else "별도재무제표(OFS, 연결 미공시로 대체)"
+    three_year_items = financial_metrics.extract_three_year_items(fin_df)
+    items_t = three_year_items["thstrm"]
+    ratios = financial_metrics.compute_financial_ratios(items_t)
+    nopat, roic = financial_metrics.compute_roic(items_t, tax_rate=tax_rate)
+
+    # ------------------------------------------------------------------
+    # 시장 데이터 (KRX)
+    # ------------------------------------------------------------------
+    market_snapshot, beta = {}, None
+    if stock_code:
+        with st.spinner("KRX 시장 데이터(주가/시가총액/PER/PBR/베타) 조회 중..."):
+            try:
+                market_snapshot = market_data.get_market_snapshot(stock_code)
+                beta = market_data.estimate_beta(stock_code)
+            except Exception as e:
+                st.warning(f"시장 데이터 조회 중 일부 실패: {e}")
+
+    beta_used = beta if beta is not None else 1.0
+    wacc_result = None
+    if market_snapshot.get("market_cap"):
+        wacc_result = financial_metrics.compute_wacc(
+            market_cap=market_snapshot["market_cap"],
+            interest_bearing_debt=items_t.get("interest_bearing_debt"),
+            interest_expense=items_t.get("interest_expense"),
+            risk_free_rate=risk_free_rate,
+            beta=beta_used,
+            equity_risk_premium=erp,
+            tax_rate=tax_rate,
+        )
+
+    pbr_calc = financial_metrics.safe_div(market_snapshot.get("market_cap"), items_t.get("total_equity"))
+    per_calc = financial_metrics.safe_div(market_snapshot.get("market_cap"), items_t.get("net_income"))
+    flags = accounting_flags.check_flags(three_year_items)
+
+    # 핵심: 분석 결과를 세션에 저장해 AI 버튼 rerun에서도 유지
+    st.session_state["analysis_key"] = analysis_key
+    st.session_state["analysis_result"] = {
+        "used_year": used_year,
+        "fs_label": fs_label,
+        "three_year_items": three_year_items,
+        "ratios": ratios,
+        "roic": roic,
+        "market_snapshot": market_snapshot,
+        "beta": beta,
+        "beta_used": beta_used,
+        "wacc_result": wacc_result,
+        "pbr_calc": pbr_calc,
+        "per_calc": per_calc,
+        "flags": flags,
+        "corp_name": corp_name,
+        "corp_code": corp_code,
+        "stock_code": stock_code,
+    }
+
+# 현재 기업/가정에 해당하는 저장된 분석이 없으면 여기서 대기
+if st.session_state.get("analysis_key") != analysis_key or "analysis_result" not in st.session_state:
+    st.info("기업을 확인한 뒤 **🚀 분석 시작**을 눌러주세요.")
     st.stop()
 
-# ------------------------------------------------------------------
-# 재무제표 수집 (당기 기준 최신 사업보고서, 없으면 이전 연도로 fallback)
-# ------------------------------------------------------------------
-current_year = datetime.now().year
-fin_df, fs_div_used, used_year = pd.DataFrame(), None, None
+# 저장된 결과 복원
+_result = st.session_state["analysis_result"]
+used_year = _result["used_year"]
+fs_label = _result["fs_label"]
+three_year_items = _result["three_year_items"]
+ratios = _result["ratios"]
+roic = _result["roic"]
+market_snapshot = _result["market_snapshot"]
+beta = _result["beta"]
+beta_used = _result["beta_used"]
+wacc_result = _result["wacc_result"]
+pbr_calc = _result["pbr_calc"]
+per_calc = _result["per_calc"]
+flags = _result["flags"]
+corp_name = _result["corp_name"]
+stock_code = _result["stock_code"]
 
-with st.spinner("OpenDART에서 재무제표 조회 중..."):
-    for y in [current_year - 1, current_year - 2, current_year - 3]:
-        df, fs_div = dart_client.get_financials_with_fallback(dart_key, corp_code, str(y))
-        if not df.empty:
-            fin_df, fs_div_used, used_year = df, fs_div, y
-            break
-
-if fin_df.empty:
-    st.error("해당 기업의 사업보고서 재무제표를 찾지 못했습니다. (최근 상장/비적정 공시 등의 사유일 수 있습니다)")
-    st.stop()
-
-fs_label = "연결재무제표(CFS)" if fs_div_used == "CFS" else "별도재무제표(OFS, 연결 미공시로 대체)"
 st.success(f"✅ {used_year}년 사업보고서 기준 {fs_label} 조회 완료")
-
-three_year_items = financial_metrics.extract_three_year_items(fin_df)
-items_t = three_year_items["thstrm"]
-ratios = financial_metrics.compute_financial_ratios(items_t)
-nopat, roic = financial_metrics.compute_roic(items_t, tax_rate=tax_rate)
-
-# ------------------------------------------------------------------
-# 시장 데이터 (KRX)
-# ------------------------------------------------------------------
-market_snapshot, beta = {}, None
-if stock_code:
-    with st.spinner("KRX 시장 데이터(주가/시가총액/PER/PBR/베타) 조회 중..."):
-        try:
-            market_snapshot = market_data.get_market_snapshot(stock_code)
-            beta = market_data.estimate_beta(stock_code)
-        except Exception as e:
-            st.warning(f"시장 데이터 조회 중 일부 실패: {e}")
-
-beta_used = beta if beta is not None else 1.0
-wacc_result = None
-if market_snapshot.get("market_cap"):
-    wacc_result = financial_metrics.compute_wacc(
-        market_cap=market_snapshot["market_cap"],
-        interest_bearing_debt=items_t.get("interest_bearing_debt"),
-        interest_expense=items_t.get("interest_expense"),
-        risk_free_rate=risk_free_rate,
-        beta=beta_used,
-        equity_risk_premium=erp,
-        tax_rate=tax_rate,
-    )
-
-# PBR/PER 자체 계산 (시장데이터 PBR/PER과 교차검증용)
-pbr_calc = financial_metrics.safe_div(market_snapshot.get("market_cap"), items_t.get("total_equity"))
-per_calc = financial_metrics.safe_div(market_snapshot.get("market_cap"), items_t.get("net_income"))
-
-# ------------------------------------------------------------------
-# 회계 이상징후 점검
-# ------------------------------------------------------------------
-flags = accounting_flags.check_flags(three_year_items)
 
 # ------------------------------------------------------------------
 # 화면 구성
@@ -220,36 +265,44 @@ with tab4:
     st.caption("AI v1.1: ROIC-WACC · 3개년 추세 · 이익의 질 · 회계 플래그를 근거 중심으로 연결하고, Bull/Base/Bear와 조건부 트리거까지 생성합니다.")
     st.caption("가치평가 / 산업별 숨은 신호 / 회계 이상징후 해석 / 매수·매도 조건을 한 번에 생성합니다. (OpenAI API 호출 1회, 비용 발생)")
 
-    if st.button("🤖 AI 분석 실행", type="primary"):
+    ai_clicked = st.button("🤖 AI 분석 실행", type="primary", key="run_ai_analysis")
+
+    payload = {
+        "company": corp_name,
+        "stock_code": stock_code,
+        "fiscal_year": used_year,
+        "fs_type": fs_label,
+        "three_year_raw_items": three_year_items,
+        "financial_ratios": ratios,
+        "roic": roic,
+        "wacc_analysis": wacc_result,
+        "beta_used": beta_used,
+        "market_snapshot": market_snapshot,
+        "pbr_self_calculated": pbr_calc,
+        "per_self_calculated": per_calc,
+        "assumptions": {
+            "risk_free_rate": risk_free_rate,
+            "equity_risk_premium": erp,
+            "tax_rate": tax_rate,
+        },
+        "accounting_flags": flags,
+    }
+
+    if ai_clicked:
         if not openai_key:
-            st.error("OpenAI API 키가 설정되지 않았습니다. 사이드바에서 입력하거나 Secrets에 등록해주세요.")
+            st.error("OpenAI API 키가 설정되지 않았습니다. Secrets에 OPENAI_API_KEY를 등록해주세요.")
         else:
-            payload = {
-                "company": corp_name,
-                "stock_code": stock_code,
-                "fiscal_year": used_year,
-                "fs_type": fs_label,
-                "three_year_raw_items": three_year_items,
-                "financial_ratios": ratios,
-                "roic": roic,
-                "wacc_analysis": wacc_result,
-                "beta_used": beta_used,
-                "market_snapshot": market_snapshot,
-                "pbr_self_calculated": pbr_calc,
-                "per_self_calculated": per_calc,
-                "assumptions": {
-                    "risk_free_rate": risk_free_rate,
-                    "equity_risk_premium": erp,
-                    "tax_rate": tax_rate,
-                },
-                "accounting_flags": flags,
-            }
             with st.spinner("AI가 데이터를 종합 분석하는 중..."):
                 try:
                     report = ai_agent.run_analysis(openai_key, payload, openai_model)
-                    st.markdown(report)
+                    st.session_state["ai_report"] = report
+                    st.session_state["ai_report_key"] = analysis_key
                 except Exception as e:
                     st.error(f"AI 분석 실패: {e}")
+
+    # AI 실행 후 다른 위젯을 눌러 rerun되어도 리포트를 유지
+    if st.session_state.get("ai_report_key") == analysis_key and st.session_state.get("ai_report"):
+        st.markdown(st.session_state["ai_report"])
 
 st.divider()
 st.caption("Data source: OpenDART(전자공시시스템), KRX(pykrx) · 본 서비스는 투자 자문이 아닌 정보 제공 목적입니다.")
