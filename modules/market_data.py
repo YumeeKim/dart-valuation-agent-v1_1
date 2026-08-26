@@ -79,27 +79,47 @@ def get_market_snapshot(ticker: str) -> dict:
     price_el = soup.select_one("p.no_today .blind")
     close_price = _to_number(price_el.get_text()) if price_el else None
 
-    # 시가총액/PER/PBR/EPS/BPS/상장주식수는 id/class가 자주 바뀌므로
-    # 한글 라벨 텍스트를 기준으로 바로 다음 셀 값을 찾는 방식이 더 안정적임
+    # 시가총액/상장주식수는 라벨이 단독으로 존재해 정확히 일치하는 라벨 기준으로 추출
     label_value: dict[str, str] = {}
-    targets = {"시가총액", "상장주식수", "PER", "PBR", "EPS", "BPS"}
+    exact_targets = {"시가총액", "상장주식수"}
     for table in soup.find_all("table"):
         for tr in table.find_all("tr"):
             cells = tr.find_all(["th", "td"])
             texts = [c.get_text(strip=True) for c in cells]
             for i, label in enumerate(texts):
-                # "PER" 라벨은 "PER l EPS" 처럼 병기된 헤더 셀도 있어
-                # 정확히 일치하는 라벨만 채택 (부분일치로 오탐 방지)
-                if label in targets and label not in label_value and i + 1 < len(cells):
+                if label in exact_targets and label not in label_value and i + 1 < len(cells):
                     label_value[label] = cells[i + 1].get_text(strip=True)
 
     market_cap_eok = _to_number(label_value.get("시가총액"))  # 네이버는 억원 단위로 표기
     market_cap = int(market_cap_eok * 1e8) if market_cap_eok is not None else None
     shares_outstanding = _to_number(label_value.get("상장주식수"))
-    per = _to_number(label_value.get("PER"))
-    pbr = _to_number(label_value.get("PBR"))
-    eps = _to_number(label_value.get("EPS"))
-    bps = _to_number(label_value.get("BPS"))
+
+    # PER/PBR은 "PER l EPS(2024.xx)" / "PBR l BPS(2024.xx)" 처럼
+    # 날짜/EPS/BPS와 한 셀에 병기된 라벨로 나오는 경우가 많아 정확히 일치하지 않음.
+    # 1순위: 네이버가 실시간 강조 표시용으로 오래 써온 안정적인 id(#_per 등)로 시도
+    # 2순위: 라벨에 "PER"/"PBR" 문자열이 포함된 행을 찾아 값 셀에서 숫자를 정규식 추출
+    def _by_id(elem_id: str):
+        el = soup.select_one(f"#{elem_id}")
+        return _to_number(el.get_text()) if el else None
+
+    def _by_label_contains(keyword: str, nth: int = 0):
+        for table in soup.find_all("table"):
+            for tr in table.find_all("tr"):
+                cells = tr.find_all(["th", "td"])
+                if not cells:
+                    continue
+                label = cells[0].get_text(strip=True)
+                if keyword in label and len(cells) > 1:
+                    value_text = cells[1].get_text(" ", strip=True)
+                    numbers = re.findall(r"-?\d[\d,]*\.?\d*", value_text)
+                    if len(numbers) > nth:
+                        return _to_number(numbers[nth])
+        return None
+
+    per = _by_id("_per") or _by_label_contains("PER", nth=0)
+    eps = _by_id("_eps") or _by_label_contains("PER", nth=1)
+    pbr = _by_id("_pbr") or _by_label_contains("PBR", nth=0)
+    bps = _by_id("_bps") or _by_label_contains("PBR", nth=1)
 
     if close_price is None or market_cap is None:
         raise RuntimeError(
