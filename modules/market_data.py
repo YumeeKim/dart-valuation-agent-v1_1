@@ -1,94 +1,117 @@
 # -*- coding: utf-8 -*-
 """
-KRX 시장 데이터 조회 모듈 (pykrx 사용, API 키 불필요)
-- 최근 영업일의 종가/시가총액/PER/PBR/BPS/EPS
-- 최근 N일 수익률로 베타(시장민감도) 계산
+네이버 금융 크롤링 기반 시장 데이터 조회 모듈 (API 키 불필요)
+- pykrx가 Streamlit Cloud 등 해외 리전에서 KRX 서버에 차단/레이트리밋 당하는
+  문제를 우회하기 위해 네이버 금융 페이지 크롤링으로 대체.
+- 현재가/시가총액/PER/PBR/EPS/BPS 스냅샷
+- 최근 N년 일별 시세로 베타(시장민감도) 계산
 
-[수정 사항]
-- KRX 서버가 클라우드(해외 리전) IP의 반복 요청을 레이트리밋/차단하는
-  경우가 있어, 호출 간 지연 + 재시도(backoff)를 추가.
-- 기존에는 '시세(OHLCV)'만 있으면 최근 거래일로 판단했으나, 시세와
-  시가총액 집계 시점이 어긋나는 경우가 있어 '시세와 시가총액이 둘 다
-  존재하는 날짜'를 최근 거래일로 판단하도록 변경.
+주의: 네이버 금융의 HTML 구조는 예고 없이 바뀔 수 있습니다.
+      값이 계속 비어 나오면 _debug_dump() 로 원본 HTML을 확인해보세요.
 """
+import ast
+import re
 import time
 from datetime import datetime, timedelta
 
 import pandas as pd
-from pykrx import stock
+import requests
+from bs4 import BeautifulSoup
 
-KOSPI_INDEX_CODE = "1001"
-KOSDAQ_INDEX_CODE = "2001"
+_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://finance.naver.com/",
+}
 
-_REQUEST_DELAY_SEC = 0.6
+_MAIN_URL = "https://finance.naver.com/item/main.naver"
+_SISE_JSON_URL = "https://api.finance.naver.com/siseJson.naver"
+
+_REQUEST_TIMEOUT = 7
 _MAX_RETRIES = 3
+_RETRY_DELAY = 0.7
 
 
-def _fmt(d: datetime) -> str:
-    return d.strftime("%Y%m%d")
-
-
-def _safe_call(func, *args, **kwargs):
-    """pykrx 호출을 재시도와 함께 감싸는 헬퍼."""
-    last_df = None
+def _get(url: str, params: dict | None = None) -> requests.Response:
+    last_exc = None
     for attempt in range(_MAX_RETRIES):
         try:
-            df = func(*args, **kwargs)
-            last_df = df
-            if df is not None and not df.empty:
-                return df
-        except Exception:
-            last_df = None
-        time.sleep(_REQUEST_DELAY_SEC * (attempt + 1))
-    return last_df if last_df is not None else pd.DataFrame()
+            resp = requests.get(url, params=params, headers=_HEADERS, timeout=_REQUEST_TIMEOUT)
+            resp.raise_for_status()
+            return resp
+        except Exception as e:  # noqa: BLE001
+            last_exc = e
+            time.sleep(_RETRY_DELAY * (attempt + 1))
+    raise RuntimeError(f"네이버 금융 요청 실패: {last_exc}")
 
 
-def get_latest_trading_date(ticker: str, lookback_days: int = 15) -> str:
-    """OHLCV와 시가총액 데이터가 '둘 다' 존재하는 가장 최근 영업일을 YYYYMMDD로 반환."""
-    today = datetime.now()
-    for i in range(lookback_days):
-        d = today - timedelta(days=i)
-        ds = _fmt(d)
-        ohlcv = _safe_call(stock.get_market_ohlcv_by_date, ds, ds, ticker)
-        if ohlcv is None or ohlcv.empty:
-            continue
-        cap = _safe_call(stock.get_market_cap_by_date, ds, ds, ticker)
-        if cap is not None and not cap.empty:
-            return ds
-    raise RuntimeError("최근 거래일 데이터를 찾을 수 없습니다. (상장폐지/코드 오류/KRX 응답 지연 가능)")
+def _to_number(text):
+    """'1,234억원' / '12.34' / '-' 같은 문자열에서 숫자만 안전하게 추출."""
+    if text is None:
+        return None
+    cleaned = re.sub(r"[^\d.\-]", "", str(text))
+    if cleaned in ("", "-", "."):
+        return None
+    try:
+        return float(cleaned) if "." in cleaned else int(cleaned)
+    except ValueError:
+        return None
+
+
+def _debug_dump(ticker: str, path: str = "naver_main_debug.html") -> str:
+    """파싱이 안 될 때 원본 HTML을 파일로 저장해 구조를 직접 확인하기 위한 도우미."""
+    resp = _get(_MAIN_URL, params={"code": ticker})
+    resp.encoding = resp.apparent_encoding
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(resp.text)
+    return path
 
 
 def get_market_snapshot(ticker: str) -> dict:
-    """현재가, 시가총액, 상장주식수, PER, PBR, EPS, BPS 스냅샷."""
-    date = get_latest_trading_date(ticker)
+    """네이버 금융 종목 메인 페이지에서 현재가/시가총액/PER/PBR/EPS/BPS 등을 크롤링."""
+    resp = _get(_MAIN_URL, params={"code": ticker})
+    resp.encoding = resp.apparent_encoding
+    soup = BeautifulSoup(resp.text, "html.parser")
 
-    ohlcv = _safe_call(stock.get_market_ohlcv_by_date, date, date, ticker)
-    cap = _safe_call(stock.get_market_cap_by_date, date, date, ticker)
-    fund = _safe_call(stock.get_market_fundamental_by_date, date, date, ticker)
+    # 현재가: <p class="no_today"><em ...><span class="blind">80,500</span>...
+    price_el = soup.select_one("p.no_today .blind")
+    close_price = _to_number(price_el.get_text()) if price_el else None
 
-    if ohlcv.empty or cap.empty:
+    # 시가총액/PER/PBR/EPS/BPS/상장주식수는 id/class가 자주 바뀌므로
+    # 한글 라벨 텍스트를 기준으로 바로 다음 셀 값을 찾는 방식이 더 안정적임
+    label_value: dict[str, str] = {}
+    targets = {"시가총액", "상장주식수", "PER", "PBR", "EPS", "BPS"}
+    for table in soup.find_all("table"):
+        for tr in table.find_all("tr"):
+            cells = tr.find_all(["th", "td"])
+            texts = [c.get_text(strip=True) for c in cells]
+            for i, label in enumerate(texts):
+                # "PER" 라벨은 "PER l EPS" 처럼 병기된 헤더 셀도 있어
+                # 정확히 일치하는 라벨만 채택 (부분일치로 오탐 방지)
+                if label in targets and label not in label_value and i + 1 < len(cells):
+                    label_value[label] = cells[i + 1].get_text(strip=True)
+
+    market_cap_eok = _to_number(label_value.get("시가총액"))  # 네이버는 억원 단위로 표기
+    market_cap = int(market_cap_eok * 1e8) if market_cap_eok is not None else None
+    shares_outstanding = _to_number(label_value.get("상장주식수"))
+    per = _to_number(label_value.get("PER"))
+    pbr = _to_number(label_value.get("PBR"))
+    eps = _to_number(label_value.get("EPS"))
+    bps = _to_number(label_value.get("BPS"))
+
+    if close_price is None or market_cap is None:
         raise RuntimeError(
-            f"시세/시가총액 데이터를 가져오지 못했습니다. (조회일: {date}, "
-            f"KRX 서버 응답 지연/차단 가능성 - 잠시 후 다시 시도해주세요)"
+            "네이버 금융에서 현재가/시가총액을 파싱하지 못했습니다. "
+            "(페이지 구조 변경 가능성 - _debug_dump()로 원본 HTML을 확인해보세요)"
         )
 
-    close_price = int(ohlcv["종가"].iloc[0])
-    market_cap = int(cap["시가총액"].iloc[0])
-    shares_outstanding = int(cap["상장주식수"].iloc[0])
-
-    per = pbr = eps = bps = None
-    if not fund.empty:
-        row = fund.iloc[0]
-        per = float(row.get("PER")) if pd.notna(row.get("PER")) else None
-        pbr = float(row.get("PBR")) if pd.notna(row.get("PBR")) else None
-        eps = float(row.get("EPS")) if pd.notna(row.get("EPS")) else None
-        bps = float(row.get("BPS")) if pd.notna(row.get("BPS")) else None
-
     return {
-        "as_of": date,
+        "as_of": datetime.now().strftime("%Y-%m-%d"),
         "close_price": close_price,
         "market_cap": market_cap,
-        "shares_outstanding": shares_outstanding,
+        "shares_outstanding": int(shares_outstanding) if shares_outstanding else None,
         "per_market": per,
         "pbr_market": pbr,
         "eps_market": eps,
@@ -96,21 +119,55 @@ def get_market_snapshot(ticker: str) -> dict:
     }
 
 
-def estimate_beta(ticker: str, years: int = 3, index_code: str = KOSPI_INDEX_CODE) -> float | None:
+def _fetch_daily_close_series(symbol: str, start: datetime, end: datetime) -> pd.Series:
+    """siseJson API로 일별 종가 시계열을 가져옴.
+    종목코드(예: '005930')와 지수 심볼(예: 'KOSPI') 모두 이 API로 조회 가능.
+    응답 형식: [['날짜','시가','고가','저가','종가','거래량'], ["20240102", ...], ...]
+    """
+    params = {
+        "symbol": symbol,
+        "requestType": 1,
+        "startTime": start.strftime("%Y%m%d"),
+        "endTime": end.strftime("%Y%m%d"),
+        "timeframe": "day",
+    }
+    resp = _get(_SISE_JSON_URL, params=params)
+    text = resp.text.strip()
+
+    try:
+        rows = ast.literal_eval(text)
+    except (ValueError, SyntaxError) as e:
+        raise RuntimeError(f"네이버 시세 데이터 파싱 실패 (응답 형식 변경 가능성): {e}")
+
+    if not rows or len(rows) < 2:
+        return pd.Series(dtype=float)
+
+    header, data_rows = rows[0], rows[1:]
+    df = pd.DataFrame(data_rows, columns=header)
+    df["날짜"] = pd.to_datetime(df["날짜"].astype(str), format="%Y%m%d", errors="coerce")
+    df["종가"] = pd.to_numeric(df["종가"], errors="coerce")
+    df = df.dropna(subset=["날짜", "종가"]).sort_values("날짜")
+    return df.set_index("날짜")["종가"]
+
+
+def estimate_beta(ticker: str, years: int = 3, index_symbol: str = "KOSPI") -> float | None:
     """최근 N년 일간 수익률로 시장(코스피) 대비 베타를 추정 (단순 회귀 기울기).
-    데이터가 부족하면 None 반환.
+    데이터가 부족하거나 조회 실패 시 None 반환 (호출부에서 기본값 1.0으로 대체됨).
     """
     end = datetime.now()
     start = end - timedelta(days=365 * years + 10)
 
-    stock_px = _safe_call(stock.get_market_ohlcv_by_date, _fmt(start), _fmt(end), ticker)
-    index_px = _safe_call(stock.get_index_ohlcv_by_date, _fmt(start), _fmt(end), index_code)
-
-    if stock_px.empty or index_px.empty:
+    try:
+        stock_close = _fetch_daily_close_series(ticker, start, end)
+        index_close = _fetch_daily_close_series(index_symbol, start, end)
+    except Exception:
         return None
 
-    s_ret = stock_px["종가"].pct_change().dropna()
-    i_ret = index_px["종가"].pct_change().dropna()
+    if stock_close.empty or index_close.empty:
+        return None
+
+    s_ret = stock_close.pct_change().dropna()
+    i_ret = index_close.pct_change().dropna()
 
     merged = pd.concat([s_ret, i_ret], axis=1, join="inner")
     merged.columns = ["stock", "index"]
